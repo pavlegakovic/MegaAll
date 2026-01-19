@@ -1,0 +1,4 @@
+Thu Jan 15 15:08:53 CET 2026
+{"storeCodes":"Mega 9 - Bulevar","data":[{"AkcijskaCijena":"0","item_code":"8004050036837","ZbirnaJedinicaMjere":"L","Dobavljac":"EXPO COMMERC","DatumAkcijeDo":"","item_name":"WC NET ANTIB.SUMMER BREEZE 750ML","Jedinicamjere":"KOM","DatumAkcijeOd":"","Opis":"","CijenaZbirneJedinice":"3.60","Skladiste":"Megamarket 9","Cijena":"2.70","Sifra":"00051"}],"requestId":"1768486133335","scenarioKey":"MegaPromet","secret":"0df8d9fc9f656d127a7483e08885ec98"}
+Thu Jan 15 15:08:53 CET 2026
+{"state":true,"code":1,"message":null,"data":"2011802742570086400"}
