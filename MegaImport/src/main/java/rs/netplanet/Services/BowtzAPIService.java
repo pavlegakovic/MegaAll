@@ -1,34 +1,32 @@
 package rs.netplanet.Services;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileWriter;
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.MalformedURLException;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.List;
-
+import rs.netplanet.Models.ItemModel;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import rs.netplanet.Models.ItemModel;
+import java.io.*;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.Date;
+import java.util.List;
+import java.util.UUID;
 
 public class BowtzAPIService {
 
-    String url = "http://37.27.183.134:8085/api/v1/item/sync";
-    String secret, storeCodes, scenarioKey;
+    private final String url = "http://46.62.129.1:8085/api/v1/item/sync";
 
-    public BowtzAPIService(String secret, String storeCodes, String scenarioKey) {
+    // isti za sve prodavnice
+    private final String secret;
+    private final String scenarioKey;
+
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyyMMdd");
+
+    public BowtzAPIService(String secret, String scenarioKey) {
         this.secret = secret;
-        this.storeCodes = storeCodes;
         this.scenarioKey = scenarioKey;
         ensureRequestLogsDir();
     }
@@ -41,61 +39,77 @@ public class BowtzAPIService {
     }
 
     private String nowForFilename() {
-        // bez ':' i razmaka => radi svuda
         return new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss").format(new Date());
     }
 
-    private String buildLogPath() {
+    private String buildLogPath(String storeCode, String requestId) {
         ensureRequestLogsDir();
-        return "RequestLogs" + File.separator + "request_" + nowForFilename() + ".txt";
+        return "RequestLogs" + File.separator
+                + "request_" + storeCode + "_" + requestId + "_" + nowForFilename() + ".txt";
     }
 
-    // requestId kao timestamp (ms)
-    private String generateRequestId() {
-        return String.valueOf(System.currentTimeMillis());
+    /**
+     * requestId mora biti uvek razlicit:
+     * storeCode_yyyyMMdd_RANDOM8
+     * npr: MegaMall_20260126_7A3F19BC
+     */
+    private String generateRequestId(String storeCode) {
+        String date = LocalDate.now().format(DATE_FMT);
+        String rnd = UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase();
+        return storeCode + "_" + date + "_" + rnd;
     }
 
-    private JSONObject makeRequestObject(String scenarioKey, String secret, String storeCodes) {
+    private JSONObject makeRequestObject(String storeCode, String requestId) {
         JSONObject requestObject = new JSONObject();
         requestObject.put("scenarioKey", scenarioKey);
         requestObject.put("secret", secret);
-        requestObject.put("storeCodes", storeCodes);
-        requestObject.put("requestId", generateRequestId());
+        requestObject.put("storeCodes", storeCode);
+        requestObject.put("requestId", requestId);
         return requestObject;
     }
 
-    private String sendRequest(JSONObject requJsonObject) {
+    /**
+     * Salje request i VRACA response body (i za 2xx i za 4xx/5xx),
+     * plus loguje HTTP status da znas da li radi ili je odbijeno.
+     */
+    private String sendRequest(JSONObject reqJsonObject) {
+        HttpURLConnection conn = null;
         try {
-            URL url = new URL(this.url);
-            HttpURLConnection urlConnection = (HttpURLConnection) url.openConnection();
+            URL u = new URL(this.url);
+            conn = (HttpURLConnection) u.openConnection();
 
-            urlConnection.setRequestMethod("POST");
-            urlConnection.setRequestProperty("Content-Type", "application/json");
-            urlConnection.setRequestProperty("Accept", "application/json");
-            urlConnection.setDoOutput(true);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setDoOutput(true);
 
-            byte[] input = requJsonObject.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream outputStream = urlConnection.getOutputStream()) {
-                outputStream.write(input, 0, input.length);
+            // da nikad ne "visi"
+            conn.setConnectTimeout(15_000);
+            conn.setReadTimeout(30_000);
+
+            byte[] input = reqJsonObject.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(input);
             }
 
-            try (BufferedReader bufferedReader = new BufferedReader(
-                    new InputStreamReader(urlConnection.getInputStream(), StandardCharsets.UTF_8))) {
+            int code = conn.getResponseCode();
+            System.out.println("[API] HTTP " + code);
 
+            InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+            if (is == null) return "HTTP " + code + " (no body)";
+
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
                 StringBuilder sb = new StringBuilder();
                 String row;
-                while ((row = bufferedReader.readLine()) != null) {
-                    sb.append(row.trim());
-                }
+                while ((row = br.readLine()) != null) sb.append(row.trim());
                 return sb.toString();
             }
 
-        } catch (MalformedURLException e) {
+        } catch (Exception e) {
             e.printStackTrace();
             return e.getMessage();
-        } catch (IOException e) {
-            e.printStackTrace();
-            return e.getMessage();
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -129,87 +143,117 @@ public class BowtzAPIService {
 
     // ===================== Public API =====================
 
-    public boolean sendWholeFile(File file, FileParser fileParser) {
-
-        JSONObject requestObject = makeRequestObject(scenarioKey, secret, storeCodes);
-        JSONArray itemsJson = new JSONArray();
+    /**
+     * Salje ceo fajl za JEDNU prodavnicu (storeCode),
+     * sa batching-om na 10.000 itema.
+     *
+     * requestId je UVEK drugaciji za svaki batch/request.
+     */
+    public boolean sendWholeFileForStore(File file, FileParser fileParser, String storeCode) {
 
         List<ItemModel> itemsList = fileParser.parseToItemsList(file);
+        if (itemsList == null) {
+            System.out.println("[" + storeCode + "] Parse failed for file: " + file.getName());
+            return false;
+        }
 
-        int itemCount = 1;
+        JSONArray itemsJson = new JSONArray();
+        int itemCount = 0;
         String response;
 
         for (ItemModel itemModel : itemsList) {
+            itemsJson.put(itemModel.parseToJSON());
+            itemCount++;
 
-            if (itemCount > 10000) {
-                // send batch
+            if (itemCount >= 10000) {
+                String requestId = generateRequestId(storeCode);
+                JSONObject requestObject = makeRequestObject(storeCode, requestId);
                 requestObject.put("data", itemsJson);
 
-                File logFile = createFileAndWrite(buildLogPath(), requestObject.toString());
+                System.out.println("[" + storeCode + "] Sending batch items=" + itemsJson.length() +
+                        " requestId=" + requestId);
+
+                File logFile = createFileAndWrite(buildLogPath(storeCode, requestId), requestObject.toString());
                 response = sendRequest(requestObject);
                 appendFile(logFile, response);
 
-                // reset
-                itemCount = 1;
+                // reset batch
                 itemsJson = new JSONArray();
-
-                // NEW request object => NEW timestamp requestId
-                requestObject = makeRequestObject(scenarioKey, secret, storeCodes);
+                itemCount = 0;
             }
-
-            itemsJson.put(itemModel.parseToJSON());
-            itemCount++;
         }
 
         // last batch
         if (itemsJson.length() > 0) {
+            String requestId = generateRequestId(storeCode);
+            JSONObject requestObject = makeRequestObject(storeCode, requestId);
             requestObject.put("data", itemsJson);
 
-            File logFile = createFileAndWrite(buildLogPath(), requestObject.toString());
+            System.out.println("[" + storeCode + "] Sending last batch items=" + itemsJson.length() +
+                    " requestId=" + requestId);
+
+            File logFile = createFileAndWrite(buildLogPath(storeCode, requestId), requestObject.toString());
             response = sendRequest(requestObject);
             appendFile(logFile, response);
         }
 
+        System.out.println("[" + storeCode + "] Transfer done! totalItems=" + itemsList.size());
         return true;
     }
 
-    public boolean sendItems(List<ItemModel> differentItems) {
+    /**
+     * Salje listu itema (razlike) za JEDNU prodavnicu (storeCode),
+     * sa batching-om na 10.000 itema.
+     *
+     * requestId je UVEK drugaciji za svaki batch/request.
+     */
+    public boolean sendItemsForStore(List<ItemModel> items, String storeCode) {
 
-        JSONObject requestObject = makeRequestObject(scenarioKey, secret, storeCodes);
+        if (items == null || items.isEmpty()) {
+            System.out.println("[" + storeCode + "] No items to send.");
+            return true;
+        }
+
         JSONArray itemsJson = new JSONArray();
-
-        int itemCount = 1;
+        int itemCount = 0;
         String response;
 
-        for (ItemModel itemModel : differentItems) {
+        for (ItemModel itemModel : items) {
+            itemsJson.put(itemModel.parseToJSON());
+            itemCount++;
 
-            if (itemCount > 10000) {
+            if (itemCount >= 10000) {
+                String requestId = generateRequestId(storeCode);
+                JSONObject requestObject = makeRequestObject(storeCode, requestId);
                 requestObject.put("data", itemsJson);
 
-                File logFile = createFileAndWrite(buildLogPath(), requestObject.toString());
+                System.out.println("[" + storeCode + "] Sending batch diffs=" + itemsJson.length() +
+                        " requestId=" + requestId);
+
+                File logFile = createFileAndWrite(buildLogPath(storeCode, requestId), requestObject.toString());
                 response = sendRequest(requestObject);
                 appendFile(logFile, response);
 
-                itemCount = 1;
+                // reset batch
                 itemsJson = new JSONArray();
-
-                // NEW request object => NEW timestamp requestId
-                requestObject = makeRequestObject(scenarioKey, secret, storeCodes);
+                itemCount = 0;
             }
-
-            itemsJson.put(itemModel.parseToJSON());
-            itemCount++;
         }
 
         if (itemsJson.length() > 0) {
+            String requestId = generateRequestId(storeCode);
+            JSONObject requestObject = makeRequestObject(storeCode, requestId);
             requestObject.put("data", itemsJson);
 
-            File logFile = createFileAndWrite(buildLogPath(), requestObject.toString());
+            System.out.println("[" + storeCode + "] Sending last batch diffs=" + itemsJson.length() +
+                    " requestId=" + requestId);
+
+            File logFile = createFileAndWrite(buildLogPath(storeCode, requestId), requestObject.toString());
             response = sendRequest(requestObject);
             appendFile(logFile, response);
         }
 
-        System.out.println("Transfer done!");
+        System.out.println("[" + storeCode + "] Transfer done! totalDiffs=" + items.size());
         return true;
     }
 }
